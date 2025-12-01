@@ -1,38 +1,55 @@
 # layerstyle advance
 
 import io
-import json # 修复: 添加缺失的json导入
-import re   # 修复: 添加缺失的re导入
+import json
+import re
 from .imagefunc import *
 
-def is_only_digits_and_spaces(s:str) -> bool:
-    return bool(re.fullmatch(r'[0-9\s]*', s))
+def is_only_digits_and_spaces(s: str, expected_count: int | None = None) -> bool:
+    """Return True if the string contains only integer tokens separated by whitespace.
 
-# --- 关键修改：增强条件解码函数，解决所有编码/解码问题 ---
+    - Rejects empty/blank strings.
+    - If expected_count is provided, the string must contain exactly that many integer tokens.
+    """
+    if not isinstance(s, str):
+        return False
+
+    s = s.strip()
+    if not s:
+        return False
+
+    parts = s.split()
+    if expected_count is not None and len(parts) != expected_count:
+        return False
+
+    # Accept integer tokens (optional leading '-' sign)
+    return all(re.fullmatch(r'-?\d+', p) for p in parts)
+
+# --- Key change: enhance conditional decoding function to handle encoding/decoding issues ---
 def _conditional_decode(text: str) -> str:
     cleaned_text = text
     decoded_text = text
     needs_cleanup = False
     
-    # 1. 通用预清理：修复API响应中出现的非标准或损坏转义序列
+    # 1. General pre-cleanup: fix non-standard or corrupted escape sequences found in API responses
     
-    # 修复非标准的 \6ee1 序列：将其转换为标准的 \u6ee1 (如果它是合法的十六进制)
+    # Fix non-standard sequences like "\6ee1": convert them to standard "\u6ee1" (if the hex is valid)
     if re.search(r'\\([0-9a-fA-F]{4})', cleaned_text):
         cleaned_text = re.sub(r'\\([0-9a-fA-F]{1,4})(?![0-9a-fA-F])', r'\\u\1', cleaned_text, flags=re.IGNORECASE)
         needs_cleanup = True
 
-    # 清理不完整的 \u 序列：移除 \u 后面跟着 0 到 3 个十六进制字符，后面不是十六进制字符的序列
-    # (这解决了 'truncated \uXXXX escape' 问题)
+    # Clean up incomplete "\u" sequences: remove occurrences of "\u" followed by 0-3 hex digits when not followed by a full hex digit
+    # (this addresses 'truncated \uXXXX escape' errors)
     if re.search(r'\\u[0-9a-fA-F]{0,3}(?![0-9a-fA-F])', cleaned_text):
         cleaned_text = re.sub(r'\\u[0-9a-fA-F]{0,3}(?![0-9a-fA-F])', '', cleaned_text, flags=re.IGNORECASE)
         needs_cleanup = True
 
 
-    # 2. 条件解码逻辑
-    # 检查是否存在字面量的 \uXXXX 序列
+    # 2. Conditional decoding logic
+    # Check whether literal "\uXXXX" escape sequences exist
     if re.search(r'\\u[0-9a-fA-F]{4}', cleaned_text):
         try:
-            # 使用 raw_unicode_escape 处理字面量转义，这是最可靠的反转义方法
+            # Use raw_unicode_escape then decode via unicode_escape to reliably unescape literal sequences
             decoded_text = cleaned_text.encode('raw_unicode_escape').decode('unicode_escape')
             needs_cleanup = True
             
@@ -40,26 +57,27 @@ def _conditional_decode(text: str) -> str:
             log(f"Warning: Unicode decoding failed during cleanup: {e}. Returning cleaned original text.", message_type='warning')
             decoded_text = cleaned_text
     else:
-        # 如果没有发现 \uXXXX 转义，则使用原始文本
+        # If no "\uXXXX" escapes are found, fall back to the original text
         decoded_text = text
 
-    # --- 3. 最终清理：移除孤立代理字符 (Lone Surrogates) ---
-    # 通过 round-trip 编码/解码并设置 errors='replace'，将无效字符替换为 U+FFFD ()，从而使字符串合法化。
-    
-    # 仅当文本发生过清洗或解码时才执行此步骤，或者文本中包含非基础ASCII字符时
+    # --- 3. Final cleanup: remove lone surrogate characters ---
+    # Perform a round-trip encode/decode with errors='replace' so invalid characters are replaced with U+FFFD,
+    # making the string valid.
+
+    # Only do this when we performed cleaning/decoding or when there are non-basic-ASCII characters
     if needs_cleanup or any(ord(c) > 127 for c in decoded_text):
         try:
-            # 编码成 UTF-8，遇到孤立代理字符时用 'replace' 替换 (解决 surrogates not allowed 错误)
+            # Encode to UTF-8 using 'replace' for lone surrogates (resolves 'surrogates not allowed' errors)
             encoded_bytes = decoded_text.encode('utf-8', errors='replace')
-            # 解码回字符串
+            # Decode back to a string
             final_text = encoded_bytes.decode('utf-8', errors='replace')
             return final_text
         except Exception as e:
-            # 如果清理失败，至少返回解码后的文本
+            # If final cleanup fails, at least return the decoded text
             log(f"Warning: Final surrogate cleanup failed: {e}.", message_type='warning')
             return decoded_text
     
-    # 如果文本没有被修改，直接返回原始文本
+    # If the text was not modified, return the original text
     return text
 
 class LS_GeminiNode:
@@ -126,7 +144,7 @@ class LS_GeminiNode:
         prompt = json.dumps(prompt)
         log(f"{self.NODE_NAME}: Request to {model}...")
         
-        # 内部函数用于处理和解码文本
+        # Internal helper to process and decode text
         def get_and_process_text(response):
             ret_text = response.text
             processed_text = _conditional_decode(ret_text)
@@ -217,14 +235,14 @@ class LS_GeminiNode_V2:
         contents.append({"text": prompt_text})
         log(f"{self.NODE_NAME}: Request to {model}...")
         
-        # 内部函数用于处理和解码文本
+        # Internal helper to process and decode text
         def get_and_process_text(response):
             ret_text = response.text
             processed_text = _conditional_decode(ret_text)
             log(f"{self.NODE_NAME}: Gemini response is:\n\033[1;36m{processed_text}\033[m")
             return processed_text
 
-        if image_1 is not None and image_2 is not None: # 2张图
+        if image_1 is not None and image_2 is not None: # two images
             for index,img in enumerate(image_1):
                 images = []
                 _image1 = tensor2pil(img.unsqueeze(0)).convert('RGB')
@@ -247,7 +265,7 @@ class LS_GeminiNode_V2:
                 )
                 ret_texts.append(get_and_process_text(response))
 
-        elif (image_1 is not None and image_2 is None) or (image_2 is not None and image_1 is None): # 1张图
+        elif (image_1 is not None and image_2 is None) or (image_2 is not None and image_1 is None): # one image
             _imgs = image_1 if image_1 is not None else image_2
             for img in _imgs:
                 _image = tensor2pil(img.unsqueeze(0)).convert('RGB')
@@ -267,7 +285,7 @@ class LS_GeminiNode_V2:
                 )
                 ret_texts.append(get_and_process_text(response))
 
-        else: # 无图
+        else: # no images
             response = client.models.generate_content(
                 model=model,
                 contents=contents,
@@ -328,7 +346,8 @@ class LS_OBJECT_DETECTOR_Gemini:
             response = g_model.generate_content([_image, g_prompt])
             ret_text = response.text
 
-            if not is_only_digits_and_spaces(ret_text):
+            # Require exactly 4 integer tokens (ymin xmin ymax xmax) — reject empty or malformed responses
+            if not is_only_digits_and_spaces(ret_text, expected_count=4):
                 ret_bboxes.append([(-1, -1, 0, 0)])
                 ret_previews.append(pil2tensor(_image))
                 log(f"{self.NODE_NAME} no object found", message_type='warning')
@@ -416,7 +435,8 @@ class LS_OBJECT_DETECTOR_Gemini_V2:
 
             ret_text = response.text
 
-            if not is_only_digits_and_spaces(ret_text):
+            # Require exactly 4 integer tokens (ymin xmin ymax xmax) — reject empty or malformed responses
+            if not is_only_digits_and_spaces(ret_text, expected_count=4):
                 ret_bboxes.append([(-1, -1, 0, 0)])
                 ret_previews.append(pil2tensor(_image))
                 log(f"{self.NODE_NAME} no object found", message_type='warning')
