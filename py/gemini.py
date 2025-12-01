@@ -1,10 +1,66 @@
 # layerstyle advance
 
 import io
+import json # 修复: 添加缺失的json导入
+import re   # 修复: 添加缺失的re导入
 from .imagefunc import *
 
 def is_only_digits_and_spaces(s:str) -> bool:
     return bool(re.fullmatch(r'[0-9\s]*', s))
+
+# --- 关键修改：增强条件解码函数，解决所有编码/解码问题 ---
+def _conditional_decode(text: str) -> str:
+    cleaned_text = text
+    decoded_text = text
+    needs_cleanup = False
+    
+    # 1. 通用预清理：修复API响应中出现的非标准或损坏转义序列
+    
+    # 修复非标准的 \6ee1 序列：将其转换为标准的 \u6ee1 (如果它是合法的十六进制)
+    if re.search(r'\\([0-9a-fA-F]{4})', cleaned_text):
+        cleaned_text = re.sub(r'\\([0-9a-fA-F]{1,4})(?![0-9a-fA-F])', r'\\u\1', cleaned_text, flags=re.IGNORECASE)
+        needs_cleanup = True
+
+    # 清理不完整的 \u 序列：移除 \u 后面跟着 0 到 3 个十六进制字符，后面不是十六进制字符的序列
+    # (这解决了 'truncated \uXXXX escape' 问题)
+    if re.search(r'\\u[0-9a-fA-F]{0,3}(?![0-9a-fA-F])', cleaned_text):
+        cleaned_text = re.sub(r'\\u[0-9a-fA-F]{0,3}(?![0-9a-fA-F])', '', cleaned_text, flags=re.IGNORECASE)
+        needs_cleanup = True
+
+
+    # 2. 条件解码逻辑
+    # 检查是否存在字面量的 \uXXXX 序列
+    if re.search(r'\\u[0-9a-fA-F]{4}', cleaned_text):
+        try:
+            # 使用 raw_unicode_escape 处理字面量转义，这是最可靠的反转义方法
+            decoded_text = cleaned_text.encode('raw_unicode_escape').decode('unicode_escape')
+            needs_cleanup = True
+            
+        except Exception as e:
+            log(f"Warning: Unicode decoding failed during cleanup: {e}. Returning cleaned original text.", message_type='warning')
+            decoded_text = cleaned_text
+    else:
+        # 如果没有发现 \uXXXX 转义，则使用原始文本
+        decoded_text = text
+
+    # --- 3. 最终清理：移除孤立代理字符 (Lone Surrogates) ---
+    # 通过 round-trip 编码/解码并设置 errors='replace'，将无效字符替换为 U+FFFD ()，从而使字符串合法化。
+    
+    # 仅当文本发生过清洗或解码时才执行此步骤，或者文本中包含非基础ASCII字符时
+    if needs_cleanup or any(ord(c) > 127 for c in decoded_text):
+        try:
+            # 编码成 UTF-8，遇到孤立代理字符时用 'replace' 替换 (解决 surrogates not allowed 错误)
+            encoded_bytes = decoded_text.encode('utf-8', errors='replace')
+            # 解码回字符串
+            final_text = encoded_bytes.decode('utf-8', errors='replace')
+            return final_text
+        except Exception as e:
+            # 如果清理失败，至少返回解码后的文本
+            log(f"Warning: Final surrogate cleanup failed: {e}.", message_type='warning')
+            return decoded_text
+    
+    # 如果文本没有被修改，直接返回原始文本
+    return text
 
 class LS_GeminiNode:
 
@@ -69,27 +125,29 @@ class LS_GeminiNode:
                 }
         prompt = json.dumps(prompt)
         log(f"{self.NODE_NAME}: Request to {model}...")
+        
+        # 内部函数用于处理和解码文本
+        def get_and_process_text(response):
+            ret_text = response.text
+            processed_text = _conditional_decode(ret_text)
+            log(f"{self.NODE_NAME}: Gemini response is:\n\033[1;36m{processed_text}\033[m")
+            return processed_text
+
         if image_1 is not None and image_2 is not None:
             for index,img in enumerate(image_1):
                 _image1 = tensor2pil(img.unsqueeze(0)).convert('RGB')
                 _image2 = tensor2pil(image_2[index].unsqueeze(0)).convert('RGB') if index < len(image_2) else tensor2pil(image_2[-1].unsqueeze(0)).convert('RGB')
                 response = g_model.generate_content([prompt, _image1, _image2], generation_config=g_cfg)
-                ret_text = response.text
-                log(f"{self.NODE_NAME}: Gemini response is:\n\033[1;36m{ret_text}\033[m")
-                ret_texts.append(ret_text)
+                ret_texts.append(get_and_process_text(response))
         elif (image_1 is not None and image_2 is None) or (image_2 is not None and image_1 is None):
             _imgs = image_1 if image_1 is not None else image_2
             for img in _imgs:
                 _image = tensor2pil(img.unsqueeze(0)).convert('RGB')
                 response = g_model.generate_content([prompt, _image], generation_config=g_cfg)
-                ret_text = response.text
-                log(f"{self.NODE_NAME}: Gemini response is:\n\033[1;36m{ret_text}\033[m")
-                ret_texts.append(ret_text)
+                ret_texts.append(get_and_process_text(response))
         else:
             response = g_model.generate_content(prompt, generation_config=g_cfg)
-            ret_text = response.text
-            log(f"{self.NODE_NAME}: Gemini response is:\n\033[1;36m{ret_text}\033[m")
-            ret_texts.append(ret_text)
+            ret_texts.append(get_and_process_text(response))
 
         return (ret_texts,)
 
@@ -158,6 +216,14 @@ class LS_GeminiNode_V2:
 
         contents.append({"text": prompt_text})
         log(f"{self.NODE_NAME}: Request to {model}...")
+        
+        # 内部函数用于处理和解码文本
+        def get_and_process_text(response):
+            ret_text = response.text
+            processed_text = _conditional_decode(ret_text)
+            log(f"{self.NODE_NAME}: Gemini response is:\n\033[1;36m{processed_text}\033[m")
+            return processed_text
+
         if image_1 is not None and image_2 is not None: # 2张图
             for index,img in enumerate(image_1):
                 images = []
@@ -179,9 +245,8 @@ class LS_GeminiNode_V2:
                     contents=contents,
                     config=gen_config
                 )
-                ret_text = response.text
-                log(f"{self.NODE_NAME}: Gemini response is:\n\033[1;36m{ret_text}\033[m")
-                ret_texts.append(ret_text)
+                ret_texts.append(get_and_process_text(response))
+
         elif (image_1 is not None and image_2 is None) or (image_2 is not None and image_1 is None): # 1张图
             _imgs = image_1 if image_1 is not None else image_2
             for img in _imgs:
@@ -200,18 +265,15 @@ class LS_GeminiNode_V2:
                     contents=contents,
                     config=gen_config
                 )
-                ret_text = response.text
-                log(f"{self.NODE_NAME}: Gemini response is:\n\033[1;36m{ret_text}\033[m")
-                ret_texts.append(ret_text)
+                ret_texts.append(get_and_process_text(response))
+
         else: # 无图
             response = client.models.generate_content(
                 model=model,
                 contents=contents,
                 config=gen_config
             )
-            ret_text = response.text
-            log(f"{self.NODE_NAME}: Gemini response is:\n\033[1;36m{ret_text}\033[m")
-            ret_texts.append(ret_text)
+            ret_texts.append(get_and_process_text(response))
 
         return (ret_texts,)
 
